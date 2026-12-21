@@ -3,6 +3,8 @@ import numpy as np
 from pathlib import Path
 from typing import Any
 from PIL import Image, UnidentifiedImageError
+from fusion import fuse_results
+from signals.metadata import check_metadata
 
 SUPPORTED_FORMATS = {"JPEG", "PNG"}
 HARD_MIN_SIDE_PX = 200
@@ -141,8 +143,29 @@ def check_image_quality(file_path: str | Path):
         "warnings": warnings,
     }
 
+def analyze_document(file_path: str | Path, doc_type: str = "passport", rois: dict | None = None):
+    quality = check_image_quality(file_path)
+    if not quality["accepted"]:
+        return {
+            "status": "rejected",
+            "doc_type": doc_type,
+            "reason": quality["reason"],
+            "message": quality["message"],
+            "tampering_score": None,
+            "verdict": None,
+            "quality": quality,
+            "signals": {},
+        }
+
+    signals = {
+        "metadata": check_metadata(file_path, is_jpeg=quality["is_lossy"]),
+        # Add future signals here (ela, noise, copy_move, stamp, trufor)
+    }
+    return fuse_results(quality, signals, doc_type=doc_type, rois=rois)
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("Usage: python3 modules/tampering/analyzer.py <image_path>", file=sys.stderr)
         sys.exit(2)
-    print(json.dumps(check_image_quality(sys.argv[1]), indent=2))
+    print(json.dumps(analyze_document(sys.argv[1]), indent=2))
