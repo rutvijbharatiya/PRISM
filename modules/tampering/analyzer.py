@@ -1,10 +1,13 @@
 import json, sys, cv2
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from PIL import Image, UnidentifiedImageError
 from fusion import fuse_results
+from signals.ela import check_ela
 from signals.metadata import check_metadata
+from signals.stamp import check_stamp
 
 SUPPORTED_FORMATS = {"JPEG", "PNG"}
 HARD_MIN_SIDE_PX = 200
@@ -143,7 +146,16 @@ def check_image_quality(file_path: str | Path):
         "warnings": warnings,
     }
 
-def analyze_document(file_path: str | Path, doc_type: str = "passport", rois: dict | None = None):
+# NOTE: Pass the original raw uploaded file (never Module 0's warped/re-saved copy),
+# because warping/re-encoding strips EXIF/XMP and destroys JPEG DCT & noise traces.
+# If Module 0 warps a photo before Module 1 OCR, pass the warp matrix so ROIs/heatmaps align.
+def analyze_document(
+    file_path: str | Path,
+    doc_type: str = "passport",
+    rois: dict | None = None,
+    stamp_templates: list[str | Path] | None = None,
+    require_stamp: bool = False,
+):
     quality = check_image_quality(file_path)
     if not quality["accepted"]:
         return {
@@ -157,15 +169,23 @@ def analyze_document(file_path: str | Path, doc_type: str = "passport", rois: di
             "signals": {},
         }
 
-    signals = {
-        "metadata": check_metadata(file_path, is_jpeg=quality["is_lossy"]),
-        # Add future signals here (ela, noise, copy_move, stamp, trufor)
-    }
+    stamp_roi = rois.get("stamp") if isinstance(rois, dict) else None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_meta = pool.submit(check_metadata, file_path, is_jpeg=quality["is_lossy"])
+        f_ela = pool.submit(check_ela, file_path, is_jpeg=quality["is_lossy"])
+        f_stamp = pool.submit(check_stamp, file_path, stamp_templates, stamp_roi, require_stamp)
+
+        signals = {
+            "metadata": f_meta.result(),
+            "ela": f_ela.result(),
+            "stamp": f_stamp.result(),
+            # Add model_client (TruFor) here next
+        }
     return fuse_results(quality, signals, doc_type=doc_type, rois=rois)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("Usage: python3 modules/tampering/analyzer.py <image_path>", file=sys.stderr)
+    if len(sys.argv) < 2:
+        print("Usage: python3 modules/tampering/analyzer.py <image_path> [stamp_template ...]", file=sys.stderr)
         sys.exit(2)
-    print(json.dumps(analyze_document(sys.argv[1]), indent=2))
+    print(json.dumps(analyze_document(sys.argv[1], stamp_templates=sys.argv[2:] or None), indent=2))
