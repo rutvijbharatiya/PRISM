@@ -3,16 +3,17 @@ import numpy as np
 from pathlib import Path
 
 WEIGHTS = {
-    "metadata": 0.25,
-    "ela": 0.45,
-    "stamp": 0.30,
-    # Add "trufor": 0.50 when model_client is wired
+    "trufor": 0.50,
+    "ela": 0.25,
+    "metadata": 0.15,
+    "stamp": 0.10,
 }
 INFO_ONLY_FLAGS = {
     "no_exif_metadata",
     "skipped_lossless_format",
     "skipped_no_templates",
     "no_stamp_detected",
+    "trufor_url_not_set",
 }
 OUTPUTS_DIR = Path(__file__).resolve().parents[2] / "outputs"
 
@@ -40,7 +41,7 @@ def _score_rois(heatmap: np.ndarray | None, rois: dict | None):
         if x2 <= x1 or y2 <= y1:
             continue
         patch = hmap[y1:y2, x1:x2]
-        scores[name] = round(float(np.percentile(patch, 90)), 2)
+        scores[name] = round(float(np.percentile(patch, 95)), 2)
     return scores
 
 
@@ -94,7 +95,11 @@ def fuse_results(quality: dict, signals: dict, doc_type: str = "passport", rois:
 
     trufor_hmap = signals.get("trufor", {}).pop("heatmap", None) if isinstance(signals.get("trufor"), dict) else None
     ela_hmap = signals.get("ela", {}).pop("heatmap", None) if isinstance(signals.get("ela"), dict) else None
-    heatmap = trufor_hmap if trufor_hmap is not None else ela_hmap
+    if trufor_hmap is not None and ela_hmap is not None:
+        t_resized = cv2.resize(trufor_hmap.astype(np.float32), (ela_hmap.shape[1], ela_hmap.shape[0]))
+        heatmap = np.maximum(t_resized, ela_hmap * 0.75)
+    else:
+        heatmap = trufor_hmap if trufor_hmap is not None else ela_hmap
 
     for name, data in signals.items():
         if not isinstance(data, dict) or data.get("score") is None:
@@ -106,7 +111,7 @@ def fuse_results(quality: dict, signals: dict, doc_type: str = "passport", rois:
         weighted_sum += weight * float(data["score"])
 
         for flag in data.get("flags", []):
-            if flag not in INFO_ONLY_FLAGS:
+            if flag not in INFO_ONLY_FLAGS and not flag.startswith("trufor_unavailable"):
                 reasons.append(f"[{name}] {flag}")
 
     region_scores = _score_rois(heatmap, rois)

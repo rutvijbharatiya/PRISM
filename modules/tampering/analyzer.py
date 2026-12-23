@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from PIL import Image, UnidentifiedImageError
 from fusion import fuse_results
+from model_client import check_trufor
 from signals.ela import check_ela
 from signals.metadata import check_metadata
 from signals.stamp import check_stamp
@@ -155,6 +156,7 @@ def analyze_document(
     rois: dict | None = None,
     stamp_templates: list[str | Path] | None = None,
     require_stamp: bool = False,
+    trufor_url: str | None = None,
 ):
     quality = check_image_quality(file_path)
     if not quality["accepted"]:
@@ -174,12 +176,13 @@ def analyze_document(
         f_meta = pool.submit(check_metadata, file_path, is_jpeg=quality["is_lossy"])
         f_ela = pool.submit(check_ela, file_path, is_jpeg=quality["is_lossy"])
         f_stamp = pool.submit(check_stamp, file_path, stamp_templates, stamp_roi, require_stamp)
+        f_trufor = pool.submit(check_trufor, file_path, trufor_url)
 
         signals = {
+            "trufor": f_trufor.result(),
             "metadata": f_meta.result(),
             "ela": f_ela.result(),
             "stamp": f_stamp.result(),
-            # Add model_client (TruFor) here next
         }
     return fuse_results(quality, signals, doc_type=doc_type, rois=rois)
 
