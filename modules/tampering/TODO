@@ -1,0 +1,2 @@
+- OCR baseline/font check — only once Module 1 passes line/word boxes
+- Need for 2–3 repeatable test files in samples/ (one genuine camera/MIDV image that scores CLEAN on TruFor, plus a tampered photo-swap / stamp sample) for the demo video
