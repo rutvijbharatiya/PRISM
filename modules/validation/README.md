@@ -1,6 +1,8 @@
 # Module 2 — Document Validation
 
-This module validates OCR/MRZ output using ICAO 9303 structure and check-digit rules.
+This module validates Indian passport OCR/MRZ output using ICAO 9303 structure
+and check-digit rules. Foreign passports, visas, and other document families
+are marked out of scope.
 
 ## Implemented behavior
 
@@ -13,6 +15,7 @@ This module validates OCR/MRZ output using ICAO 9303 structure and check-digit r
 - Visual-zone and MRZ consistency checks
 - Local SQLite watchlist lookup
 - Optional authorized API watchlist lookup
+- Document-number and name watchlist lookup when the configured source supports it
 
 ## Main file
 

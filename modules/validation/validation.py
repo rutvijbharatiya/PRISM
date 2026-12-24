@@ -1,6 +1,7 @@
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,107 @@ def _mrz_digit(value: str) -> int:
     return total % 10
 
 
+_VERHOEFF_D = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+    (2, 3, 4, 0, 1, 7, 8, 9, 5, 6),
+    (3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+    (4, 0, 1, 2, 3, 9, 5, 6, 7, 8),
+    (5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+    (6, 5, 9, 8, 7, 1, 0, 4, 3, 2),
+    (7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+    (8, 7, 6, 5, 9, 3, 2, 1, 0, 4),
+    (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+)
+_VERHOEFF_P = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+    (5, 8, 0, 3, 7, 9, 6, 1, 4, 2),
+    (8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+    (9, 4, 5, 3, 1, 2, 6, 8, 7, 0),
+    (4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+    (2, 7, 9, 3, 8, 0, 6, 4, 1, 5),
+    (7, 0, 4, 6, 9, 1, 3, 2, 5, 8),
+)
+_VERHOEFF_INV = (0, 4, 3, 2, 1, 5, 6, 7, 8, 9)
+
+
+def _verhoeff_check(value: str) -> bool:
+    """Validate the Verhoeff checksum of a complete numeric identifier."""
+    digits = re.sub(r"\s+", "", str(value or ""))
+    if not digits or not digits.isdigit():
+        return False
+    checksum = 0
+    for index, character in enumerate(reversed(digits)):
+        checksum = _VERHOEFF_D[checksum][_VERHOEFF_P[index % 8][int(character)]]
+    return _VERHOEFF_INV[checksum] == 0
+
+
+def _non_mrz_result(ocr_output: dict, document_type: str, db_path: str) -> dict:
+    fields = ocr_output.get("fields") or {}
+    raw_text = ocr_output.get("raw_text") or []
+    doc_number = re.sub(r"\s+", "", str(fields.get("document_number") or "")).upper()
+    full_name = str(fields.get("full_name") or "").strip()
+    birth = _date_value(fields.get("date_of_birth"))
+    expiry = _date_value(fields.get("expiry_date"))
+    checks: dict[str, bool] = {}
+
+    if document_type == "AADHAAR":
+        aadhaar_number = re.sub(r"\s+", "", doc_number)
+        checks["number_format"] = bool(re.fullmatch(r"[2-9]\d{11}", aadhaar_number))
+        checks["verhoeff_checksum"] = bool(checks["number_format"] and _verhoeff_check(aadhaar_number))
+        checks["not_placeholder"] = bool(
+            checks["number_format"]
+            and len(set(aadhaar_number)) > 1
+            and not re.fullmatch(r"012345678901|123456789012|987654321098", aadhaar_number)
+        )
+        age = (date.today() - birth).days // 365 if birth else None
+        checks["dob_realistic"] = bool(birth and date(1900, 1, 1) <= birth <= date.today() and age is not None and 0 <= age <= 120)
+    elif document_type == "PAN":
+        checks["number_format"] = bool(re.fullmatch(r"[A-Z]{5}\d{4}[A-Z]", doc_number))
+        entity_codes = set("PCHFA TBLJG".replace(" ", ""))
+        checks["entity_code"] = bool(checks["number_format"] and doc_number[3] in entity_codes)
+        if checks["number_format"] and doc_number[3] == "P" and full_name:
+            surname = re.sub(r"[^A-Z]", " ", full_name.upper()).split()
+            checks["surname_initial"] = bool(surname and doc_number[4] == surname[-1][0])
+        else:
+            checks["surname_initial"] = True
+    elif document_type == "DRIVING_LICENSE":
+        checks["number_format"] = bool(
+            re.fullmatch(r"[A-Z]{2}[- ]?\d{2}[- ]?\d{4}[- ]?\d{7}", doc_number)
+        )
+        checks["expiry_date_present"] = expiry is not None
+        checks["not_expired"] = bool(expiry and expiry >= date.today())
+    elif document_type == "VOTER_ID":
+        checks["number_format"] = bool(re.fullmatch(r"[A-Z]{3}\d{7}", doc_number))
+    else:
+        checks["supported_document_type"] = False
+
+    watchlist_hit, watchlist_reason, watchlist_available = _watchlist_lookup(
+        db_path, doc_number, full_name=full_name or None
+    )
+    valid = bool(checks and all(checks.values()) and not watchlist_hit)
+    summary = f"{document_type.replace('_', ' ').title()} checks passed." if valid else f"{document_type.replace('_', ' ').title()} requires review."
+    if watchlist_hit:
+        summary = "Watchlist match found; manual review required."
+    elif not watchlist_available:
+        summary += " Watchlist unavailable."
+
+    return {
+        "valid": valid,
+        "document_type": document_type,
+        "checks": checks,
+        "watchlist_hit": bool(watchlist_hit),
+        "watchlist_available": bool(watchlist_available),
+        "watchlist_reason": watchlist_reason,
+        "summary": summary,
+        "selected_doc_number": doc_number,
+        "selected_date_of_birth": birth.isoformat() if birth else None,
+        "selected_expiry_date": expiry.isoformat() if expiry else None,
+        "flags": (["WATCHLIST_HIT"] if watchlist_hit else []) + (["WATCHLIST_UNAVAILABLE"] if not watchlist_available else []),
+    }
+
+
 def _td3_checks(lines: Any) -> dict[str, bool]:
     """Validate TD3 structure-dependent check digits."""
     failed = {
@@ -103,7 +205,9 @@ def _td3_checks(lines: Any) -> dict[str, bool]:
     if (
         len(first) != 44
         or len(second) != 44
-        or not first.startswith("P<")
+        # Legacy issuers used a national subtype letter here (e.g. Azerbaijan
+        # PC/PS/PD passports); current ICAO codes also use this position.
+        or not (first.startswith("P<") or re.fullmatch(r"P[A-Z]", first[:2]))
         or not re.fullmatch(r"[A-Z0-9<]{44}", first)
         or not re.fullmatch(r"[A-Z0-9<]{44}", second)
     ):
@@ -285,13 +389,17 @@ def _checks_for_mrz(lines: Any) -> tuple[str, dict[str, bool | None]]:
 def _watchlist_lookup(
     db_path: str,
     doc_number: str,
+    full_name: str | None = None,
 ) -> tuple[bool, str | None, bool]:
     """Read-only watchlist lookup."""
-    if not doc_number:
+    if not doc_number and not full_name:
         return False, None, False
 
     if WATCHLIST_API_URL:
-        query = urlencode({"doc_number": doc_number})
+        query_values = {"doc_number": doc_number} if doc_number else {}
+        if full_name:
+            query_values["full_name"] = full_name
+        query = urlencode(query_values)
         separator = "&" if "?" in WATCHLIST_API_URL else "?"
         request = Request(
             f"{WATCHLIST_API_URL}{separator}{query}",
@@ -335,22 +443,36 @@ def _watchlist_lookup(
         database_uri = (
             f"file:{Path(db_path).resolve().as_posix()}?mode=ro"
         )
-        with sqlite3.connect(
+        with closing(sqlite3.connect(
             database_uri,
             uri=True,
             timeout=1.0,
-        ) as connection:
+        )) as connection:
+            columns = {
+                str(row[1]).lower()
+                for row in connection.execute("PRAGMA table_info(watchlist)")
+            }
+            if not columns:
+                return False, None, False
+            conditions: list[str] = []
+            params: list[str] = []
+            if doc_number and "doc_number" in columns:
+                conditions.append("UPPER(doc_number) = UPPER(?)")
+                params.append(doc_number)
+            name_column = next((col for col in ("full_name", "name") if col in columns), None)
+            if full_name and name_column:
+                conditions.append(f"UPPER({name_column}) = UPPER(?)")
+                params.append(full_name)
+            if not conditions:
+                return False, None, True
+            reason_column = "reason" if "reason" in columns else None
+            reason_select = reason_column or "NULL"
             row = connection.execute(
-                """
-                SELECT reason
-                FROM watchlist
-                WHERE UPPER(doc_number) = UPPER(?)
-                LIMIT 1
-                """,
-                (doc_number,),
+                f"SELECT {reason_select} FROM watchlist WHERE " + " OR ".join(conditions) + " LIMIT 1",
+                tuple(params),
             ).fetchone()
 
-        return (True, str(row[0]), True) if row else (False, None, True)
+        return (True, str(row[0]) if row[0] else None, True) if row else (False, None, True)
 
     except (sqlite3.Error, OSError, ValueError):
         return False, None, False
@@ -366,15 +488,54 @@ def validate_document(
     MRZ-derived fields are trusted only when:
       1. There are exactly two TD3 lines.
       2. Both lines contain exactly 44 permitted characters.
-      3. The first line starts with P<.
+      3. The first line starts with P and has a valid passport subtype/filler.
       4. All implemented TD3 check digits pass.
 
     If MRZ is not trusted, visual fields are used provisionally for document
     number and date checks. Visual OCR is not proof of authenticity.
     """
+    document_type = str(ocr_output.get("document_type") or "").upper()
+    mrz_data = ocr_output.get("mrz_data") or {}
+    mrz_lines = mrz_data.get("mrz_lines") or []
+    legacy_mrz = bool(mrz_data.get("mrz_lines") or mrz_data.get("mrz_type"))
+    # Keep compatibility with callers that provide the legacy MRZ-only result
+    # shape without the newer document_type field.
+    if document_type in {"", "UNKNOWN"} and legacy_mrz:
+        document_type = "PASSPORT"
+    issuer = str(
+        mrz_data.get("issuing_country")
+        or mrz_data.get("issuer_code")
+        or (mrz_lines[0][2:5] if mrz_lines and len(str(mrz_lines[0])) >= 5 else "")
+    ).upper()
+    if document_type in {"VISA", "FOREIGN_PASSPORT"} or (
+        document_type == "PASSPORT" and issuer and issuer != "IND"
+    ):
+        return {
+            "valid": False,
+            "document_type": document_type or "UNSUPPORTED",
+            "checks": {"india_issued_document": False},
+            "flags": ["DOCUMENT_OUT_OF_SCOPE"],
+            "watchlist_hit": False,
+            "watchlist_available": False,
+            "summary": "PRISM currently checks India-issued identity documents and Indian passports. This document is out of scope.",
+        }
+    if document_type != "PASSPORT":
+        return {
+            "valid": False,
+            "document_type": document_type or "UNKNOWN",
+            "checks": {"indian_passport_recognized": False},
+            "flags": [
+                "DOCUMENT_TYPE_UNRECOGNIZED"
+                if document_type in {"", "UNKNOWN"}
+                else "DOCUMENT_OUT_OF_SCOPE"
+            ],
+            "watchlist_hit": False,
+            "watchlist_available": False,
+            "summary": "PRISM currently verifies Indian passports only. Upload an Indian passport or review this document manually.",
+        }
+
     flags: list[str] = []
 
-    mrz_data = ocr_output.get("mrz_data") or {}
     viz_data = ocr_output.get("viz_data") or {}
     lines = mrz_data.get("mrz_lines", [])
 
@@ -387,7 +548,7 @@ def validate_document(
             re.fullmatch(r"[A-Z0-9<]{44}", line)
             for line in line_values
         )
-        and line_values[0].startswith("P<")
+        and (line_values[0].startswith("P<") or re.fullmatch(r"P[A-Z]", line_values[0][:2]))
     ) or bool(
         mrz_type == "TD2"
         and len(line_values) == 2
@@ -463,6 +624,10 @@ def validate_document(
     if not iso_code_valid:
         flags.append("ISO3_CODE_INVALID_OR_MISSING")
 
+    issuer_valid = issuer == "IND"
+    if not issuer_valid:
+        flags.append("ISSUING_COUNTRY_NOT_IND")
+
     # ICAO TD3 document-number field is at most 9 characters.
     doc_number_format_valid = bool(
         re.fullmatch(r"[A-Z0-9<]{1,9}", doc_number.upper())
@@ -500,8 +665,15 @@ def validate_document(
                 ):
                     mismatches += 1
 
-            elif _normalized(viz_value) != _normalized(mrz_value):
-                mismatches += 1
+            else:
+                viz_normalized = _normalized(viz_value)
+                mrz_normalized = _normalized(mrz_value)
+                # Indian passports print "INDIAN" in the visual zone while
+                # their ICAO MRZ uses the ISO alpha-3 value "IND".
+                if field == "nationality" and viz_normalized == "INDIAN":
+                    viz_normalized = "IND"
+                if viz_normalized != mrz_normalized:
+                    mismatches += 1
 
     viz_mrz_match = bool(
         mrz_trusted and comparable > 0 and mismatches == 0
@@ -553,6 +725,9 @@ def validate_document(
     watchlist_hit, watchlist_reason, watchlist_available = _watchlist_lookup(
         db_path,
         doc_number,
+        full_name=str(
+            viz_data.get("full_name") or mrz_data.get("full_name") or ""
+        ).strip() or None,
     )
 
     if watchlist_hit:
@@ -560,7 +735,26 @@ def validate_document(
     if not watchlist_available:
         flags.append("WATCHLIST_UNAVAILABLE")
 
+    checks = {
+        "mrz_trusted": bool(mrz_trusted),
+        "issuing_country_valid": bool(issuer_valid),
+        "iso_code_valid": bool(iso_code_valid),
+        "document_number_format": bool(doc_number_format_valid),
+        "date_of_birth_valid": bool(birth and birth <= today),
+        "expiry_date_valid": bool(expiry and expiry >= today),
+        "viz_mrz_match": bool(viz_mrz_match) if comparable else True,
+    }
+    valid = bool(all(checks.values()) and not watchlist_hit)
+    summary = "Passport checks passed." if valid else "Passport checks require review."
+    if watchlist_hit:
+        summary = "Watchlist match found; manual review required."
+
     return {
+        "valid": valid,
+        "document_type": document_type or "PASSPORT",
+        "checks": checks,
+        "watchlist_hit": bool(watchlist_hit),
+        "summary": summary,
         "icao_standard": bool(icao_standard),
         "mrz_type": mrz_type,
         "mrz_trusted": bool(mrz_trusted),

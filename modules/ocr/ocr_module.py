@@ -1,5 +1,6 @@
 
 import re
+from datetime import date
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -171,7 +172,7 @@ def _parse_mrz_lines(text: str) -> tuple[list[str], str]:
         second = candidates[index + 1]
 
         if (
-            first.startswith("P<")
+            first.startswith("P")
             and len(first) == 44
             and len(second) == 44
         ):
@@ -184,7 +185,7 @@ def _parse_mrz_lines(text: str) -> tuple[list[str], str]:
         second = candidates[index + 1]
 
         if (
-            first.startswith("P<")
+            first.startswith("P")
             and 35 <= len(first) <= 60
             and 35 <= len(second) <= 60
         ):
@@ -220,7 +221,7 @@ def _td3_fields(
         return result
 
     first, second = lines
-    if not first.startswith("P<") or len(second) < 28:
+    if not first.startswith("P") or len(second) < 28:
         return result
     if not allow_candidate and (
         len(first) != 44 or len(second) != 44
@@ -350,16 +351,59 @@ def _fastmrz_fields(image_path: str) -> dict[str, Any]:
         parsed = reader.get_details(image_path)
 
         if isinstance(parsed, dict):
-            return {
+            normalized = {
                 str(key).strip().lower().replace(" ", "_"): value
                 for key, value in parsed.items()
                 if value not in (None, "")
             }
 
+            # FastMRZ 3.x renamed several fields from the older API shape
+            # this module used. Normalize them at the adapter boundary so the
+            # rest of PRISM keeps its existing OCR contract.
+            aliases = {
+                "doc_number": "document_number",
+                "nationality": "nationality_code",
+                "date_of_birth": "birth_date",
+                "doc_number_check_digit": "document_number_checkdigit",
+                "date_of_birth_check_digit": "birth_date_checkdigit",
+                "expiry_date_check_digit": "expiry_date_checkdigit",
+            }
+            for target, source in aliases.items():
+                if not normalized.get(target) and normalized.get(source):
+                    normalized[target] = normalized[source]
+
+            given = normalized.get("given_names") or normalized.get("given_name")
+            surname = normalized.get("surname")
+            if not normalized.get("full_name") and (given or surname):
+                normalized["full_name"] = " ".join(
+                    part for part in (given, surname) if part
+                ).strip()
+
+            mrz_text = normalized.get("mrz_text")
+            if mrz_text:
+                normalized["mrz_lines"] = [
+                    _clean_mrz_line(line)
+                    for line in str(mrz_text).splitlines()
+                    if _clean_mrz_line(line)
+                ]
+            return normalized
+
     except Exception as exc:
         print(f"[MRZ] FastMRZ extraction failed: {exc}")
 
     return {}
+
+
+def _merge_mrz_data(ocr_data: dict[str, Any], fast_data: dict[str, Any]) -> dict[str, Any]:
+    """Prefer a successful structured MRZ parse over noisy OCR line guesses."""
+    merged = dict(ocr_data)
+    if fast_data.get("status") == "SUCCESS":
+        merged.update(fast_data)
+    else:
+        for key, value in fast_data.items():
+            if value not in (None, "", [], {}) and merged.get(key) in (None, "", [], {}):
+                merged[key] = value
+    return merged
 
 
 # --------------------------------------------------
@@ -538,6 +582,128 @@ def _viz_fields_from_blocks(
     return fields
 
 
+def _classify_document(
+    raw_text: list[str],
+    mrz_lines: list[str],
+    mrz_data: dict[str, Any] | None = None,
+) -> str:
+    """Classify Indian passports and mark other document families out of scope."""
+    text = "\n".join(raw_text).upper()
+    compact = re.sub(r"\s+", "", text)
+
+    mrz_data = mrz_data or {}
+    if mrz_lines or mrz_data.get("mrz_type") in {"TD1", "TD2", "TD3"}:
+        if re.search(r"\bVISA\b", text):
+            return "VISA"
+        first_line = mrz_lines[0] if mrz_lines else str((mrz_data.get("mrz_lines") or [""])[0])
+        issuer = str(
+            mrz_data.get("issuing_country")
+            or mrz_data.get("issuer_code")
+            or (first_line[2:5] if len(first_line) >= 5 else "")
+        ).upper()
+        return "PASSPORT" if issuer == "IND" else "FOREIGN_PASSPORT"
+    if mrz_data.get("document_code") in {"P", "V"} or mrz_data.get("doc_number"):
+        if mrz_data.get("document_code") == "V":
+            return "VISA"
+        issuer = str(mrz_data.get("issuing_country") or mrz_data.get("issuer_code") or "").upper()
+        return "PASSPORT" if issuer == "IND" else "FOREIGN_PASSPORT"
+    if re.search(r"\bVISA\b", text):
+        return "VISA"
+    if re.search(r"\bPASSPORT\b", text) or "REPUBLIC OF" in text:
+        return "PASSPORT" if "INDIA" in text else "FOREIGN_PASSPORT"
+    return "UNKNOWN"
+
+
+def _structured_fields(
+    document_type: str,
+    raw_text: list[str],
+    mrz_data: dict[str, Any],
+    viz_data: dict[str, Any],
+) -> dict[str, str | None]:
+    """Map legacy OCR results to the stable cross-module field contract."""
+    text = "\n".join(raw_text).upper()
+    fields: dict[str, str | None] = {
+        "full_name": mrz_data.get("full_name") or None,
+        "document_number": mrz_data.get("doc_number") or viz_data.get("doc_number") or None,
+        "date_of_birth": None,
+        "expiry_date": None,
+        "sex": mrz_data.get("sex") or viz_data.get("sex") or None,
+        "nationality": mrz_data.get("nationality") or viz_data.get("nationality") or None,
+        "father_or_guardian_name": None,
+    }
+
+    def parse_date(match: str | None) -> str | None:
+        if not match:
+            return None
+        cleaned = match.strip().replace(".", "/")
+        if re.fullmatch(r"\d{6}", cleaned):
+            year = int(cleaned[:2])
+            cutoff = (date.today().year % 100 + 10) % 100
+            full_year = 2000 + year if year <= cutoff else 1900 + year
+            try:
+                from datetime import date as date_type
+                return date_type(full_year, int(cleaned[2:4]), int(cleaned[4:6])).isoformat()
+            except ValueError:
+                return None
+        value = _parse_visual_date(cleaned)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return value
+        return None
+
+    if document_type in {"AADHAAR", "PAN", "DRIVING_LICENSE", "VOTER_ID"}:
+        if document_type == "AADHAAR":
+            match = re.search(r"(?<!\d)([2-9]\d{3})\s?([0-9]{4})\s?([0-9]{4})(?!\d)", text)
+            if match:
+                fields["document_number"] = "".join(match.groups())
+        elif document_type == "PAN":
+            match = re.search(r"(?<![A-Z0-9])([A-Z]{5}[0-9]{4}[A-Z])(?![A-Z0-9])", text)
+            if match:
+                fields["document_number"] = match.group(1)
+        elif document_type == "VOTER_ID":
+            match = re.search(r"(?<![A-Z0-9])([A-Z]{3}[0-9]{7})(?![A-Z0-9])", text)
+            if match:
+                fields["document_number"] = match.group(1)
+        elif document_type == "DRIVING_LICENSE":
+            match = re.search(r"(?<![A-Z0-9])([A-Z]{2}[- ]?\d{2}[- ]?\d{4}[- ]?\d{7})(?![A-Z0-9])", text)
+            if match:
+                fields["document_number"] = re.sub(r"\s+", "", match.group(1))
+
+        # Label-following values are common across card layouts. Keep this
+        # deliberately conservative so unrelated lines are not promoted to PII.
+        lines = [re.sub(r"\s+", " ", line).strip() for line in raw_text if line.strip()]
+        for index, line in enumerate(lines):
+            upper = line.upper()
+            next_line = lines[index + 1] if index + 1 < len(lines) else ""
+            if fields["full_name"] is None and re.search(r"\b(NAME|HOLDER)\b", upper):
+                inline = re.search(r"(?:NAME|HOLDER)\s*[:\-]?\s*([A-Z][A-Z .'-]{2,})$", upper)
+                candidate = inline.group(1).strip() if inline else next_line.upper()
+                if candidate and not re.search(r"\d|GOVERNMENT|DEPARTMENT|AADHAAR|PASSPORT|LICEN[CS]E", candidate):
+                    fields["full_name"] = candidate
+            if fields["father_or_guardian_name"] is None and re.search(r"FATHER|GUARDIAN|RELATION", upper):
+                candidate = re.sub(r"^.*?(?:FATHER(?:'S)? NAME|GUARDIAN|RELATION)\s*[:\-]?\s*", "", upper).strip()
+                fields["father_or_guardian_name"] = candidate if candidate and candidate != upper else (next_line.upper() or None)
+            if fields["date_of_birth"] is None and re.search(r"DOB|DATE OF BIRTH|BIRTH", upper):
+                candidate = upper + " " + next_line.upper()
+                date_match = re.search(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{8})\b", candidate)
+                if date_match:
+                    fields["date_of_birth"] = parse_date(date_match.group(1))
+            if fields["expiry_date"] is None and re.search(r"EXPIRY|EXPIRES|VALID(?:ITY)?\s*(?:UPTO|UNTIL|TO)", upper):
+                candidate = upper + " " + next_line.upper()
+                date_match = re.search(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{8})\b", candidate)
+                if date_match:
+                    fields["expiry_date"] = parse_date(date_match.group(1))
+
+    if fields["date_of_birth"] is None:
+        fields["date_of_birth"] = parse_date(mrz_data.get("date_of_birth") or viz_data.get("date_of_birth"))
+    if fields["expiry_date"] is None:
+        fields["expiry_date"] = parse_date(mrz_data.get("expiry_date") or viz_data.get("expiry_date"))
+
+    for key, value in fields.items():
+        if value is not None:
+            fields[key] = str(value).strip() or None
+    return fields
+
+
 # --------------------------------------------------
 # MAIN OCR FUNCTION
 # --------------------------------------------------
@@ -554,6 +720,20 @@ def extract_ocr(
     if image is None:
         return {
             "doc_type": "unknown",
+            "document_type": "UNKNOWN",
+            "has_mrz": False,
+            "mrz_lines": [],
+            "fields": {
+                "full_name": None,
+                "document_number": None,
+                "date_of_birth": None,
+                "expiry_date": None,
+                "sex": None,
+                "nationality": None,
+                "father_or_guardian_name": None,
+            },
+            "display_fields": {},
+            "raw_text": [],
             "quality": 0.0,
             "mrz_data": {},
             "viz_data": {},
@@ -684,10 +864,16 @@ def extract_ocr(
 
     # Optional FastMRZ results.
     fastmrz_data = _fastmrz_fields(str(image_path))
-
-    for key, value in fastmrz_data.items():
-        if value not in (None, ""):
-            mrz_data.setdefault(key, value)
+    if fastmrz_data.get("status") == "SUCCESS":
+        mrz_data = _merge_mrz_data(mrz_data, fastmrz_data)
+        flags = [
+            flag for flag in flags
+            if flag not in {"MRZ_NOT_DETECTED", "MRZ_CANDIDATE_NONSTANDARD_LENGTH"}
+        ]
+    else:
+        mrz_data = _merge_mrz_data(mrz_data, fastmrz_data)
+    if mrz_data.get("mrz_type") in {"TD1", "TD2", "TD3"}:
+        detected_type = str(mrz_data["mrz_type"])
 
     # Visual field extraction.
     viz_data = _viz_fields_from_blocks(raw_blocks)
@@ -703,13 +889,27 @@ def extract_ocr(
         if confidences else 0.0
     )
 
+    raw_text = [block["text"] for block in raw_blocks]
+    # FastMRZ can recover a valid passport MRZ even when PaddleOCR misses the
+    # machine-readable lines. Use that structured evidence for classification.
+    if not mrz_lines and mrz_data.get("mrz_lines"):
+        mrz_lines = list(mrz_data["mrz_lines"])
+        flags = [flag for flag in flags if flag != "MRZ_NOT_DETECTED"]
+    document_type = _classify_document(raw_text, mrz_lines, mrz_data)
+    fields = _structured_fields(document_type, raw_text, mrz_data, viz_data)
+    display_fields = dict(fields)
+    # Keep the historical doc_type value (TD1/TD2/TD3/UNKNOWN) for callers
+    # that used it as the MRZ parser result; document_type is the new family.
     doc_type = detected_type.upper()
-
-    if doc_type == "UNKNOWN":
-        doc_type = "UNKNOWN"
 
     return {
         "doc_type": doc_type,
+        "document_type": document_type,
+        "has_mrz": bool(mrz_lines),
+        "mrz_lines": mrz_lines,
+        "fields": fields,
+        "display_fields": display_fields,
+        "raw_text": raw_text,
         "quality": quality,
         "mrz_data": mrz_data,
         "viz_data": viz_data,

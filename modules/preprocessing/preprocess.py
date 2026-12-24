@@ -8,7 +8,7 @@ from typing import Union
 
 BASE = Path(__file__).resolve().parent
 REPO_ROOT = BASE.parents[1]
-IN_DIR = REPO_ROOT / "samples" / "passports"
+IN_DIR = REPO_ROOT / "datasets" / "indian_passports" / "positive"
 OUT_DIR = REPO_ROOT / "outputs" / "preprocessing"
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 

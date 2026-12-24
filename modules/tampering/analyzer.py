@@ -4,13 +4,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from PIL import Image, UnidentifiedImageError
-from fusion import fuse_results
-from model_client import check_trufor
-from signals.ela import check_ela
-from signals.metadata import check_metadata
-from signals.stamp import check_stamp
+try:
+    from .fusion import fuse_results
+    from .model_client import check_trufor
+    from .signals.ela import check_ela
+    from .signals.metadata import check_metadata
+    from .signals.stamp import check_stamp
+except ImportError:  # Support direct script execution from this module folder.
+    from fusion import fuse_results
+    from model_client import check_trufor
+    from signals.ela import check_ela
+    from signals.metadata import check_metadata
+    from signals.stamp import check_stamp
 
-SUPPORTED_FORMATS = {"JPEG", "PNG"}
+SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP"}
 HARD_MIN_SIDE_PX = 200
 SOFT_MIN_SHORT_SIDE_PX = 600
 SOFT_MIN_LONG_SIDE_PX = 900
@@ -27,6 +34,8 @@ def _format_matches_extension(detected_format: str, suffix: str):
         return ext in {".jpg", ".jpeg", ".jpe", ".jfif"}
     if detected_format == "PNG":
         return ext == ".png"
+    if detected_format == "WEBP":
+        return ext == ".webp"
     return False
 
 
@@ -39,6 +48,7 @@ def _reject(path: str, reason: str, message: str, **extra: Any):
         "file_path": path,
         "format": None,
         "is_lossy": None,
+        "is_jpeg": None,
         "width": None,
         "height": None,
         "mode": None,
@@ -101,6 +111,7 @@ def check_image_quality(file_path: str | Path):
                     f"Image is too small ({width}x{height}); minimum short side is {HARD_MIN_SIDE_PX}px.",
                     format=detected_format,
                     is_lossy=detected_format == "JPEG",
+                    is_jpeg=detected_format == "JPEG",
                     width=width,
                     height=height,
                     mode=mode,
@@ -108,9 +119,12 @@ def check_image_quality(file_path: str | Path):
                 )
 
             warnings: list[str] = []
-            is_lossy = (detected_format == "JPEG")
+            is_jpeg = detected_format == "JPEG"
+            is_lossy = detected_format in {"JPEG", "WEBP"}
             if not is_lossy:
                 warnings.append("lossless_format_ela_unreliable")
+            elif not is_jpeg:
+                warnings.append("ela_unreliable_format")
 
             if path.suffix and not _format_matches_extension(detected_format, path.suffix):
                 warnings.append(
@@ -139,6 +153,7 @@ def check_image_quality(file_path: str | Path):
         "file_path": path_str,
         "format": detected_format,
         "is_lossy": is_lossy,
+        "is_jpeg": is_jpeg,
         "width": width,
         "height": height,
         "mode": mode,
@@ -157,7 +172,9 @@ def analyze_document(
     stamp_templates: list[str | Path] | None = None,
     require_stamp: bool = False,
     trufor_url: str | None = None,
+    document_type: str | None = None,
 ):
+    doc_type = str(document_type or doc_type or "UNKNOWN").upper()
     quality = check_image_quality(file_path)
     if not quality["accepted"]:
         return {
@@ -172,18 +189,29 @@ def analyze_document(
         }
 
     stamp_roi = rois.get("stamp") if isinstance(rois, dict) else None
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        f_meta = pool.submit(check_metadata, file_path, is_jpeg=quality["is_lossy"])
-        f_ela = pool.submit(check_ela, file_path, is_jpeg=quality["is_lossy"])
-        f_stamp = pool.submit(check_stamp, file_path, stamp_templates, stamp_roi, require_stamp)
+    stamp_expected = doc_type == "PASSPORT"
+    max_workers = 4 if stamp_expected else 3
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        f_meta = pool.submit(check_metadata, file_path, is_jpeg=quality.get("is_jpeg", False))
+        f_ela = pool.submit(check_ela, file_path, is_jpeg=quality.get("is_jpeg", False))
         f_trufor = pool.submit(check_trufor, file_path, trufor_url)
 
         signals = {
             "trufor": f_trufor.result(),
             "metadata": f_meta.result(),
             "ela": f_ela.result(),
-            "stamp": f_stamp.result(),
         }
+        if stamp_expected:
+            signals["stamp"] = check_stamp(
+                file_path, stamp_templates, stamp_roi, require_stamp
+            )
+        else:
+            signals["stamp"] = {
+                "score": None,
+                "available": False,
+                "stamp_bbox": None,
+                "flags": ["stamp_check_skipped_for_document_type"],
+            }
     return fuse_results(quality, signals, doc_type=doc_type, rois=rois)
 
 

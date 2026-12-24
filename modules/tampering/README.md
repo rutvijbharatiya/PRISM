@@ -17,7 +17,7 @@ export TRUFOR_URL="https://<your-current-subdomain>.trycloudflare.com"
 Or pass it directly in Python:
 
 ```python
-analyze_document("samples/specimen_passport.jpg", trufor_url="https://<your-current-subdomain>.trycloudflare.com")
+analyze_document("datasets/indian_passports/positive/passport_01.png", trufor_url="https://<your-current-subdomain>.trycloudflare.com")
 ```
 
 > **Fallback behavior:** If `TRUFOR_URL` is unset, expired, or Colab disconnects, `model_client.py` times out cleanly after 15s and switches to `"mode": "cpu_fallback"` (ELA + metadata + stamp) without crashing.
@@ -35,7 +35,7 @@ pip install -r modules/tampering/requirements.txt
 export TRUFOR_URL="https://<your-current-subdomain>.trycloudflare.com"
 
 # Run on an image (or pass optional stamp templates after the image path)
-python3 modules/tampering/analyzer.py samples/specimen_passport.jpg
+python3 modules/tampering/analyzer.py datasets/indian_passports/positive/passport_01.png
 ```
 
 ---
@@ -48,8 +48,8 @@ sys.path.insert(0, "modules/tampering")
 from analyzer import analyze_document
 
 result = analyze_document(
-    file_path="samples/specimen_passport.jpg",  # MUST be original raw uploaded file
-    doc_type="passport",                        # "passport" | "visa" | ...
+    file_path="datasets/indian_passports/positive/passport_01.png",  # MUST be original raw uploaded file
+    doc_type="passport",                        # Indian passport
     rois=None,                                  # optional Module 1 boxes: {"photo": [x1,y1,x2,y2], ...}
     stamp_templates=None,                       # optional list of genuine stamp image paths
     require_stamp=False,
@@ -65,7 +65,9 @@ result = analyze_document(
   - `overlay_path`: path to generated `outputs/<stem>_overlay.png` for the UI
   - `region_scores`: per-ROI score dict (`{name: 0.0..1.0}`) when `rois` is provided
   - `reasons` / `warnings`: plain-English flags for the officer dashboard
-- **Rejected (`status == "rejected"`):** unreadable, missing, tiny (`< 200px`), or non-JPEG/PNG file (`tampering_score: None`, `reason`, `message`).
+- PRISM's desktop app sends Indian passports to the forensic module. Stamp analysis runs for passports; unavailable forensic evidence is reported as `UNAVAILABLE`.
+- JPEG, PNG, and WebP uploads are accepted.
+- **Rejected (`status == "rejected"`):** unreadable, missing, tiny (`< 200px`), or unsupported image file (`tampering_score: None`, `reason`, `message`). JPEG, PNG, and WebP are supported.
 
 > **Note for `modules/preprocessing/` & `integration/`:** Always pass the **original raw uploaded file** to `analyze_document()`—never a perspective-warped or re-saved copy, which strips EXIF/XMP metadata and destroys JPEG DCT and noise traces.
 

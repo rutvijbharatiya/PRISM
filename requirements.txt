@@ -1,0 +1,24 @@
+# PRISM Indian passport screening: OCR, MRZ validation, tampering, and face match
+numpy>=1.26.0
+pillow>=10.4.0
+customtkinter>=5.2.2
+# The desktop live-face capture uses cv2.imshow; use the GUI-enabled wheel.
+opencv-python>=4.10.0
+pycountry>=24.6.1
+requests>=2.31.0
+exifread>=3.0.0
+
+# Indian passport OCR and MRZ parsing
+paddleocr>=3.0.0
+fastmrz>=3.1.0
+# PaddlePaddle wheels are available for supported Python versions through 3.13.
+paddlepaddle>=3.3.1; python_version < "3.14"
+
+# Face verification module
+deepface>=0.0.106
+retina-face>=0.0.19
+onnxruntime>=1.20.0
+
+# TruFor is served separately from Google Colab. Install its server packages
+# in the Colab runtime, not in this desktop environment: yacs, timm, fastapi,
+# uvicorn, python-multipart. Colab supplies PyTorch.

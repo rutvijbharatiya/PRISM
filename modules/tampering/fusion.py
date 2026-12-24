@@ -114,13 +114,26 @@ def fuse_results(quality: dict, signals: dict, doc_type: str = "passport", rois:
             if flag not in INFO_ONLY_FLAGS and not flag.startswith("trufor_unavailable"):
                 reasons.append(f"[{name}] {flag}")
 
+    has_forensic_signal = any(
+        name in {"trufor", "ela", "stamp"}
+        and isinstance(data, dict)
+        and data.get("score") is not None
+        for name, data in signals.items()
+    )
+    metadata_score = signals.get("metadata", {}).get("score") if isinstance(signals.get("metadata"), dict) else None
+    if not has_forensic_signal and (metadata_score is None or float(metadata_score) <= 0):
+        # A metadata scan that found no edit markers is not enough evidence to
+        # clear a lossless image when ELA, TruFor, and stamp analysis are absent.
+        total_weight = 0.0
+        weighted_sum = 0.0
+
     region_scores = _score_rois(heatmap, rois)
     for region, r_score in region_scores.items():
         if r_score >= 0.40:
             reasons.append(f"[roi] suspicious activity in '{region}' ({r_score:.2f})")
 
     overlay_path = _save_overlay(quality["file_path"], heatmap, rois, region_scores, signals.get("stamp"))
-    tampering_score = round((weighted_sum / total_weight) * 100) if total_weight > 0 else 0
+    tampering_score = round((weighted_sum / total_weight) * 100) if total_weight > 0 else None
     mode = "gpu_trufor" if trufor_hmap is not None else "cpu_fallback"
 
     return {
@@ -128,7 +141,7 @@ def fuse_results(quality: dict, signals: dict, doc_type: str = "passport", rois:
         "doc_type": doc_type,
         "mode": mode,
         "tampering_score": tampering_score,
-        "verdict": _verdict(tampering_score),
+        "verdict": _verdict(tampering_score) if tampering_score is not None else "UNAVAILABLE",
         "warnings": list(quality.get("warnings", [])),
         "reasons": reasons,
         "region_scores": region_scores,

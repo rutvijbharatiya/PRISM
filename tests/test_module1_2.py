@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -103,6 +104,14 @@ class ModuleOneTwoTests(unittest.TestCase):
                 self.assertTrue(result["viz_mrz_match"])
                 self.assertEqual(result["selected_doc_number"], "AB1234567")
 
+    def test_azerbaijan_pc_passport_code_is_valid_td3(self) -> None:
+        lines = [
+            "PCAZEABDULLAYEV<<DIL<<<<<<<<<<<<<<<<<<<<<<<<",
+            "C193895647AZE9408148M28081525188L2V<<<<<<<42",
+        ]
+        result = validation._td3_checks(lines)
+        self.assertTrue(result["valid"])
+
     def test_visual_document_number_removes_mrz_check_digit(self) -> None:
         self.assertEqual(validation._document_number("TST1234567"), "TST123456")
 
@@ -122,14 +131,15 @@ class ModuleOneTwoTests(unittest.TestCase):
     def test_local_watchlist_lookup(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             db_path = Path(directory) / "watchlist.db"
-            with sqlite3.connect(db_path) as connection:
-                connection.execute(
-                    "CREATE TABLE watchlist (doc_number TEXT, reason TEXT)"
-                )
-                connection.execute(
-                    "INSERT INTO watchlist VALUES (?, ?)",
-                    ("AB1234567", "Test watchlist entry"),
-                )
+            with closing(sqlite3.connect(db_path)) as connection:
+                with connection:
+                    connection.execute(
+                        "CREATE TABLE watchlist (doc_number TEXT, reason TEXT)"
+                    )
+                    connection.execute(
+                        "INSERT INTO watchlist VALUES (?, ?)",
+                        ("AB1234567", "Test watchlist entry"),
+                    )
 
             hit, reason, available = validation._watchlist_lookup(
                 str(db_path),
