@@ -6,9 +6,8 @@
 
 > **TODO:** Replace this placeholder with your ≤3-minute demo video before submission.
 > - *GitHub drag-and-drop:* Edit this file on GitHub and drag your `.mp4` here to auto-embed a playable video.
-> - *YouTube / Drive link:* `[![PRISM Demo](https://img.youtube.com/vi/<VIDEO_ID>/0.jpg)](https://youtu.be/<VIDEO_ID>)`
-
-<!-- Paste embedded video URL or clickable thumbnail link here -->
+> - *Demo:* 
+(https://github.com/user-attachments/assets/ad2b5af3-f040-480d-92a0-5b83cde15c3d)
 
 ---
 
