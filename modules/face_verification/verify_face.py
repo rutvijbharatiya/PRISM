@@ -159,7 +159,7 @@ def verify_live_against_document(
     selfie_path: str,
     model_name: str = "ArcFace",
     detector_backend: str = "retinaface",
-    threshold: float = 0.68,
+    threshold: float = 0.40,
 ) -> dict:
     """Compare a live selfie with a detected card portrait and check duplicates."""
     doc_crop, doc_backend = _crop_detected_face(
@@ -311,7 +311,7 @@ def verify_against_all(
     live_image_path: str,
     model_name: str = "ArcFace",
     detector_backend: str = "retinaface",
-    threshold: float = 0.68,
+    threshold: float = 0.40,
 ) -> dict:
     # 1. Anti-spoofing on live frame only
     live_faces = DeepFace.extract_faces(
